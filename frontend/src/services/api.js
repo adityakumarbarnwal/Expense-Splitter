@@ -6,10 +6,9 @@
  * cookie on every request — JWT is NEVER stored in localStorage.
  *
  * Timeout strategy:
- * - Global default: 30s (covers AI/Gemini endpoints that may be slow)
- * - Per-route overrides: faster timeouts on lightweight endpoints, explicit
- *   15s timeout on the dashboard (which does balance calculation per group)
- *   to surface real hangs without waiting a full 30s.
+ * - No arbitrary 30,000ms client-side request termination timeout (`timeout: 0`)
+ *   so legitimate slower operations (like AI parsing or large queries) are not
+ *   prematurely aborted by Axios.
  */
 
 import axios from 'axios';
@@ -22,7 +21,7 @@ const apiClient = axios.create({
     'Content-Type': 'application/json',
   },
   withCredentials: true, // Send httpOnly auth cookie on every request
-  timeout: 30000, // 30s global default (AI/Gemini endpoints may be slower)
+  timeout: 0, // No arbitrary timeout limit
 });
 
 /**
@@ -63,8 +62,7 @@ export const authApi = {
   register: (data) => apiClient.post('/auth/register', data).then((r) => r.data),
   login: (data) => apiClient.post('/auth/login', data).then((r) => r.data),
   logout: () => apiClient.post('/auth/logout').then((r) => r.data),
-  // /auth/me: JWT decode + one indexed lookup — should be fast; cap at 10s
-  me: () => apiClient.get('/auth/me', { timeout: 10000 }).then((r) => r.data),
+  me: () => apiClient.get('/auth/me').then((r) => r.data),
   forgotPassword: (data) => apiClient.post('/auth/forgot-password', data).then((r) => r.data),
   verifyOTP: (data) => apiClient.post('/auth/verify-otp', data).then((r) => r.data),
   resetPassword: (data) => apiClient.post('/auth/reset-password', data).then((r) => r.data),
@@ -75,9 +73,7 @@ export const authApi = {
 // ===========================
 
 export const dashboardApi = {
-  // Dashboard does balance calculation per group — cap at 15s so we surface
-  // real MongoDB hangs quickly instead of waiting the full 30s global timeout.
-  get: () => apiClient.get('/dashboard', { timeout: 15000 }).then((r) => r.data),
+  get: () => apiClient.get('/dashboard').then((r) => r.data),
 };
 
 // ===========================
@@ -105,7 +101,7 @@ export const expensesApi = {
   create: (groupId, data) => apiClient.post(`/groups/${groupId}/expenses`, data).then((r) => r.data),
   update: (expenseId, data) => apiClient.patch(`/expenses/${expenseId}`, data).then((r) => r.data),
   delete: (expenseId) => apiClient.delete(`/expenses/${expenseId}`),
-  // AI parse — may call Gemini; use the global 30s timeout (no override needed)
+  // AI parse
   parseAI: (groupId, data) => apiClient.post(`/groups/${groupId}/expenses/parse-ai`, data).then((r) => r.data),
 };
 
@@ -114,6 +110,7 @@ export const expensesApi = {
 // ===========================
 
 export const balancesApi = {
+  getFriendBalances: () => apiClient.get('/balances/friends').then((r) => r.data),
   getBalances: (groupId) => apiClient.get(`/groups/${groupId}/balances`).then((r) => r.data),
   listSettlements: (groupId) => apiClient.get(`/groups/${groupId}/settlements`).then((r) => r.data),
   recordSettlement: (groupId, data) =>
@@ -157,7 +154,6 @@ export const aiApi = {
 export const insightsApi = {
   getGroupInsights: (groupId) =>
     apiClient.get(`/groups/${groupId}/insights`).then((r) => r.data),
-  // AI insights calls Gemini — allow up to 25s before giving up
   getAIInsights: (groupId, stats) =>
-    apiClient.post(`/groups/${groupId}/insights/ai`, { stats }, { timeout: 25000 }).then((r) => r.data),
+    apiClient.post(`/groups/${groupId}/insights/ai`, { stats }).then((r) => r.data),
 };

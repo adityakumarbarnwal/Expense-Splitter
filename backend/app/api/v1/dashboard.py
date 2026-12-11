@@ -11,13 +11,14 @@ Performance notes:
 """
 
 import logging
+from collections import defaultdict
 from fastapi import APIRouter, Depends
 from bson import ObjectId
 
 from app.core.auth import get_current_user
 from app.db.database import get_database
 from app.schemas.all_schemas import DashboardResponse, ExpenseParticipantResponse, ExpenseResponse, GroupListItem
-from app.services.balance_engine import calculate_group_balances
+from app.services.balance_engine import compute_group_balances_from_docs
 
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
 logger = logging.getLogger(__name__)
@@ -55,7 +56,18 @@ async def get_dashboard(current_user=Depends(get_current_user)):
         ):
             all_member_names[str(u["_id"])] = u.get("name", "Unknown")
 
-    # 3. Compute balances across all groups (uses batch-fetched names — no extra DB calls)
+    # 3. Batch-fetch expenses & settlements once for all groups (eliminates 2*N queries)
+    group_ids = [str(g["_id"]) for g in groups]
+    group_name_map: dict[str, str] = {str(g["_id"]): g.get("name", "") for g in groups}
+
+    expenses_by_group: dict[str, list[dict]] = defaultdict(list)
+    settlements_by_group: dict[str, list[dict]] = defaultdict(list)
+    if group_ids:
+        async for exp in db.expenses.find({"group_id": {"$in": group_ids}}):
+            expenses_by_group[exp["group_id"]].append(exp)
+        async for st in db.settlements.find({"group_id": {"$in": group_ids}}):
+            settlements_by_group[st["group_id"]].append(st)
+
     total_you_owe = 0.0
     total_you_are_owed = 0.0
     group_net_balances: dict[str, float] = {}  # group_id → user net balance
@@ -68,11 +80,11 @@ async def get_dashboard(current_user=Depends(get_current_user)):
         member_names = {uid: all_member_names.get(uid, "Unknown") for uid in member_ids}
 
         try:
-            balances = await calculate_group_balances(
-                db=db,
-                group_id=group_id,
+            balances = compute_group_balances_from_docs(
                 member_ids=member_ids,
                 member_names=member_names,
+                expenses=expenses_by_group.get(group_id, []),
+                settlements=settlements_by_group.get(group_id, []),
             )
 
             if user_id in balances:
@@ -86,17 +98,21 @@ async def get_dashboard(current_user=Depends(get_current_user)):
             logger.warning("Balance calculation failed for group %s: %s", group_id, e)
 
     # 4. Recent expenses across all user's groups (last 10)
-    group_ids = [str(g["_id"]) for g in groups]
-    recent_expenses_raw = await db.expenses.find(
-        {"group_id": {"$in": group_ids}},
-        sort=[("created_at", -1)],
-        limit=10,
-    ).to_list(10)
+    recent_expenses_raw = (
+        await db.expenses.find(
+            {"group_id": {"$in": group_ids}},
+            sort=[("created_at", -1)],
+            limit=10,
+        ).to_list(10)
+        if group_ids
+        else []
+    )
 
     recent_expenses = [
         ExpenseResponse(
             id=str(e["_id"]),
             group_id=e["group_id"],
+            group_name=group_name_map.get(e["group_id"]) or None,
             description=e["description"],
             amount=e["amount"],
             payer_id=e["payer_id"],

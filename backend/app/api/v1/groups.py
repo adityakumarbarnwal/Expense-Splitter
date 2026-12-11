@@ -15,6 +15,7 @@ Routes:
 """
 
 import logging
+from collections import defaultdict
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
 from bson import ObjectId
@@ -65,15 +66,16 @@ async def _require_member(group: dict, user_id: str) -> None:
 
 
 async def _get_members_info(db, member_ids: list[str]) -> list[MemberInfo]:
-    """Fetch user details for a list of member IDs."""
+    """Fetch user details for a list of member IDs in a single batch query."""
+    valid_oids = [ObjectId(uid) for uid in member_ids if ObjectId.is_valid(uid)]
+    if not valid_oids:
+        return []
+    user_map: dict[str, dict] = {}
+    async for user in db.users.find({"_id": {"$in": valid_oids}}, {"name": 1, "email": 1}):
+        user_map[str(user["_id"])] = user
     members = []
     for uid in member_ids:
-        if not ObjectId.is_valid(uid):
-            continue
-        user = await db.users.find_one(
-            {"_id": ObjectId(uid)},
-            {"name": 1, "email": 1},
-        )
+        user = user_map.get(uid)
         if user:
             members.append(MemberInfo(
                 id=uid,
@@ -104,7 +106,7 @@ async def _build_group_response(db, group: dict) -> GroupResponse:
 @router.get("", response_model=list[GroupListItem])
 async def list_groups(current_user=Depends(get_current_user)):
     """List all groups the authenticated user belongs to, with net position."""
-    from app.services.balance_engine import calculate_group_balances
+    from app.services.balance_engine import compute_group_balances_from_docs
     db = get_database()
     user_id = str(current_user["_id"])
 
@@ -113,23 +115,44 @@ async def list_groups(current_user=Depends(get_current_user)):
         sort=[("created_at", -1)],
     ).to_list(100)
 
+    if not groups:
+        return []
+
+    # Batch-fetch all unique member names, expenses, and settlements across groups
+    group_ids = [str(g["_id"]) for g in groups]
+    all_member_oids = [
+        ObjectId(uid)
+        for uid in {uid for g in groups for uid in g.get("member_ids", [])}
+        if ObjectId.is_valid(uid)
+    ]
+    all_member_names: dict[str, str] = {}
+    if all_member_oids:
+        async for u in db.users.find({"_id": {"$in": all_member_oids}}, {"name": 1}):
+            all_member_names[str(u["_id"])] = u.get("name", "Unknown")
+
+    expenses_by_group: dict[str, list[dict]] = defaultdict(list)
+    async for exp in db.expenses.find({"group_id": {"$in": group_ids}}):
+        expenses_by_group[exp["group_id"]].append(exp)
+
+    settlements_by_group: dict[str, list[dict]] = defaultdict(list)
+    async for st in db.settlements.find({"group_id": {"$in": group_ids}}):
+        settlements_by_group[st["group_id"]].append(st)
+
     result = []
     for g in groups:
         group_id_str = str(g["_id"])
         member_ids: list[str] = g.get("member_ids", [])
-
-        # Fetch member names for balance engine
-        member_names: dict[str, str] = {}
-        async for u in db.users.find(
-            {"_id": {"$in": [ObjectId(uid) for uid in member_ids if ObjectId.is_valid(uid)]}},
-            {"name": 1},
-        ):
-            member_names[str(u["_id"])] = u.get("name", "Unknown")
+        member_names = {uid: all_member_names.get(uid, "Unknown") for uid in member_ids}
 
         # Calculate net position for current user
         user_net_balance = None
         try:
-            balances = await calculate_group_balances(db, group_id_str, member_ids, member_names)
+            balances = compute_group_balances_from_docs(
+                member_ids=member_ids,
+                member_names=member_names,
+                expenses=expenses_by_group.get(group_id_str, []),
+                settlements=settlements_by_group.get(group_id_str, []),
+            )
             if user_id in balances:
                 user_net_balance = balances[user_id]["net_balance"]
         except Exception as e:

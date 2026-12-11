@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { CheckCircle, Edit2, X, AlertTriangle, Sparkles } from 'lucide-react';
+import MemberDropdown from '../common/MemberDropdown';
 
 /**
  * AIConfirmationCard — Shows AI-parsed expense details for user review.
@@ -152,17 +153,15 @@ export default function AIConfirmationCard({
         <div>
           <label className="label text-xs">Paid by</label>
           {isEditing ? (
-            <select
+            <MemberDropdown
+              members={members}
               value={editedResult.payer_name}
-              onChange={(e) => setEditedResult((p) => ({ ...p, payer_name: e.target.value }))}
-              className="input"
-              required
-            >
-              <option value="">Select payer</option>
-              {members.map((m) => (
-                <option key={m.id} value={m.name}>{m.name}</option>
-              ))}
-            </select>
+              onChange={(val) => setEditedResult((p) => ({ ...p, payer_name: val }))}
+              valueKey="name"
+              placeholder="Select payer"
+              allowClear={false}
+              ariaLabel="Paid by"
+            />
           ) : (
             <p className={`font-medium ${editedResult.payer_name ? 'text-gray-900' : 'text-red-500 italic'}`}>
               {editedResult.payer_name || 'Not detected — please edit'}

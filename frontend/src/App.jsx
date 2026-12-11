@@ -16,6 +16,7 @@ import GroupsPage from './pages/GroupsPage';
 import GroupDetailPage from './pages/GroupDetailPage';
 import ExpensesPage from './pages/ExpensesPage';
 import BalancesPage from './pages/BalancesPage';
+import FriendsPage from './pages/FriendsPage';
 import ProfilePage from './pages/ProfilePage';
 import GroupInsightsPage from './pages/GroupInsightsPage';
 
@@ -62,6 +63,7 @@ function App() {
           >
             <Route path="dashboard" element={<DashboardPage />} />
             <Route path="groups" element={<GroupsPage />} />
+            <Route path="friends" element={<FriendsPage />} />
             <Route path="groups/:groupId" element={<GroupDetailPage />} />
             <Route path="groups/:groupId/expenses" element={<ExpensesPage />} />
             <Route path="groups/:groupId/balances" element={<BalancesPage />} />

@@ -7,6 +7,7 @@ import {
 import toast from 'react-hot-toast';
 import { groupsApi, balancesApi } from '../services/api';
 import { LoadingSpinner, ErrorMessage, EmptyState } from '../components/common/UI';
+import MemberDropdown from '../components/common/MemberDropdown';
 import { useAuth } from '../contexts/AuthContext';
 
 function formatCurrency(amount) {
@@ -27,7 +28,7 @@ function getAvatarColor(name) {
   return avatarColors[(name || 'A').charCodeAt(0) % avatarColors.length];
 }
 
-function SettlementEditForm({ settlement, members, onSave, onCancel, saving }) {
+function SettlementEditForm({ settlement, members, currentUserId, onSave, onCancel, saving }) {
   const [payerId, setPayerId] = useState(
     settlement.payer_id || members.find(m => m.name === settlement.payer_name)?.id || ''
   );
@@ -64,21 +65,31 @@ function SettlementEditForm({ settlement, members, onSave, onCancel, saving }) {
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <div>
           <label className="label text-xs">Who paid *</label>
-          <select value={payerId} onChange={e => setPayerId(e.target.value)} className="input text-sm" required>
-            <option value="">Select payer</option>
-            {members.map(m => (
-              <option key={m.id} value={m.id}>{m.name}</option>
-            ))}
-          </select>
+          <MemberDropdown
+            members={members}
+            currentUserId={currentUserId}
+            value={payerId}
+            onChange={setPayerId}
+            valueKey="id"
+            placeholder="Select payer"
+            allowClear={false}
+            size="sm"
+            ariaLabel="Who paid"
+          />
         </div>
         <div>
           <label className="label text-xs">Paid to *</label>
-          <select value={receiverId} onChange={e => setReceiverId(e.target.value)} className="input text-sm" required>
-            <option value="">Select receiver</option>
-            {members.map(m => (
-              <option key={m.id} value={m.id}>{m.name}</option>
-            ))}
-          </select>
+          <MemberDropdown
+            members={members}
+            currentUserId={currentUserId}
+            value={receiverId}
+            onChange={setReceiverId}
+            valueKey="id"
+            placeholder="Select receiver"
+            allowClear={false}
+            size="sm"
+            ariaLabel="Paid to"
+          />
         </div>
         <div>
           <label className="label text-xs">Amount (₹) *</label>
@@ -300,25 +311,29 @@ export default function BalancesPage() {
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div>
                 <label className="label">Who paid *</label>
-                <select value={settleForm.payer_id}
-                  onChange={(e) => setSettleForm(p => ({ ...p, payer_id: e.target.value }))}
-                  className="input" required>
-                  <option value="">Select payer</option>
-                  {members.map(m => (
-                    <option key={m.id} value={m.id}>{m.name}{m.id === user?.id ? ' (You)' : ''}</option>
-                  ))}
-                </select>
+                <MemberDropdown
+                  members={members}
+                  currentUserId={user?.id}
+                  value={settleForm.payer_id}
+                  onChange={(val) => setSettleForm(p => ({ ...p, payer_id: val }))}
+                  valueKey="id"
+                  placeholder="Select payer"
+                  allowClear={false}
+                  ariaLabel="Who paid"
+                />
               </div>
               <div>
                 <label className="label">Paid to *</label>
-                <select value={settleForm.receiver_id}
-                  onChange={(e) => setSettleForm(p => ({ ...p, receiver_id: e.target.value }))}
-                  className="input" required>
-                  <option value="">Select receiver</option>
-                  {members.map(m => (
-                    <option key={m.id} value={m.id}>{m.name}{m.id === user?.id ? ' (You)' : ''}</option>
-                  ))}
-                </select>
+                <MemberDropdown
+                  members={members}
+                  currentUserId={user?.id}
+                  value={settleForm.receiver_id}
+                  onChange={(val) => setSettleForm(p => ({ ...p, receiver_id: val }))}
+                  valueKey="id"
+                  placeholder="Select receiver"
+                  allowClear={false}
+                  ariaLabel="Paid to"
+                />
               </div>
               <div>
                 <label className="label">Amount (₹) *</label>
@@ -478,6 +493,7 @@ export default function BalancesPage() {
                   key={s.id}
                   settlement={s}
                   members={members}
+                  currentUserId={user?.id}
                   onSave={handleUpdateSettlement}
                   onCancel={() => setEditingSettlementId(null)}
                   saving={savingSettlement}

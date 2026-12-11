@@ -1,6 +1,6 @@
 import React from 'react';
 import { Outlet, Link, NavLink, useNavigate } from 'react-router-dom';
-import { LayoutDashboard, Users, LogOut, UserCircle, Zap } from 'lucide-react';
+import { LayoutDashboard, Users, UserCheck, LogOut, UserCircle, Zap } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import NotificationBell from '../layout/NotificationBell';
 import toast from 'react-hot-toast';
@@ -60,6 +60,10 @@ export default function Layout() {
                 <NavLink to="/groups" className={navLinkClass}>
                   <Users className="w-4 h-4" />
                   Groups
+                </NavLink>
+                <NavLink to="/friends" className={navLinkClass}>
+                  <UserCheck className="w-4 h-4" />
+                  Friends
                 </NavLink>
               </div>
             )}
@@ -122,6 +126,10 @@ export default function Layout() {
           <NavLink to="/groups" className={navLinkClass}>
             <Users className="w-4 h-4" />
             Groups
+          </NavLink>
+          <NavLink to="/friends" className={navLinkClass}>
+            <UserCheck className="w-4 h-4" />
+            Friends
           </NavLink>
           <NavLink to="/profile" className={navLinkClass}>
             <UserCircle className="w-4 h-4" />

@@ -7,6 +7,7 @@ import {
 import toast from 'react-hot-toast';
 import { groupsApi, expensesApi } from '../services/api';
 import { LoadingSpinner, ErrorMessage, EmptyState } from '../components/common/UI';
+import MemberDropdown from '../components/common/MemberDropdown';
 import AIConfirmationCard from '../components/ai/AIConfirmationCard';
 import NaturalLanguageInput from '../components/ai/NaturalLanguageInput';
 import { useAuth } from '../contexts/AuthContext';
@@ -82,12 +83,17 @@ function ExpenseEditForm({ expense, members, currentUserId, onSaved, onCancel, s
       </div>
       <div>
         <label className="label text-xs">Paid by *</label>
-        <select value={payerId} onChange={e => setPayerId(e.target.value)}
-          className="input text-sm" required>
-          {members.map(m => (
-            <option key={m.id} value={m.id}>{m.name}{m.id === currentUserId ? ' (You)' : ''}</option>
-          ))}
-        </select>
+        <MemberDropdown
+          members={members}
+          currentUserId={currentUserId}
+          value={payerId}
+          onChange={setPayerId}
+          valueKey="id"
+          placeholder="Select who paid"
+          allowClear={false}
+          size="sm"
+          ariaLabel="Paid by"
+        />
       </div>
       <div>
         <label className="label text-xs">Split between *</label>
@@ -485,14 +491,16 @@ export default function ExpensesPage() {
 
             <div>
               <label className="label">Paid by *</label>
-              <select value={formData.payer_id}
-                onChange={e => setFormData(p => ({ ...p, payer_id: e.target.value }))}
-                className="input" required>
-                <option value="">Select who paid</option>
-                {members.map(m => (
-                  <option key={m.id} value={m.id}>{m.name}{m.id === user?.id ? ' (You)' : ''}</option>
-                ))}
-              </select>
+              <MemberDropdown
+                members={members}
+                currentUserId={user?.id}
+                value={formData.payer_id}
+                onChange={(val) => setFormData(p => ({ ...p, payer_id: val }))}
+                valueKey="id"
+                placeholder="Select who paid"
+                allowClear={false}
+                ariaLabel="Paid by"
+              />
             </div>
 
             <div>

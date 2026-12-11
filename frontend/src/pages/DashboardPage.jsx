@@ -270,7 +270,27 @@ export default function DashboardPage() {
                 <li key={exp.id} className="flex items-center justify-between py-2.5
                                              border-b border-slate-100/60 last:border-0">
                   <div className="min-w-0 flex-1">
-                    <p className="text-sm font-semibold text-slate-800 truncate">{exp.description}</p>
+                    <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                      <p className="text-sm font-semibold text-slate-800 truncate">
+                        {exp.description}
+                      </p>
+                      {exp.group_name ? (
+                        <Link
+                          to={`/groups/${exp.group_id}/expenses`}
+                          className="text-[11px] font-semibold px-2 py-0.5 rounded-full
+                                     bg-indigo-50/90 text-indigo-600 border border-indigo-100/80
+                                     hover:bg-indigo-100 transition-colors truncate max-w-[140px] flex-shrink-0"
+                          title={exp.group_name}
+                        >
+                          {exp.group_name}
+                        </Link>
+                      ) : (
+                        <span className="text-[11px] font-medium px-2 py-0.5 rounded-full
+                                         bg-slate-100 text-slate-400 flex-shrink-0">
+                          Deleted group
+                        </span>
+                      )}
+                    </div>
                     <p className="text-xs text-slate-400 mt-0.5">
                       {exp.payer_name} · {formatDate(exp.created_at)}
                     </p>

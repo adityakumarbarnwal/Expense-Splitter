@@ -166,6 +166,7 @@ class ExpenseParticipantResponse(BaseModel):
 class ExpenseResponse(BaseModel):
     id: str
     group_id: str
+    group_name: Optional[str] = None
     description: str
     amount: float
     payer_id: str
@@ -204,6 +205,30 @@ class GroupBalancesResponse(BaseModel):
     balances: list[MemberBalanceResponse]
     settlement_suggestions: list[SettlementSuggestion]
     is_settled: bool
+
+
+class FriendGroupBalance(BaseModel):
+    group_id: str
+    group_name: str
+    net_balance: float  # Positive: friend owes current user; Negative: current user owes friend
+
+
+class FriendBalanceItem(BaseModel):
+    friend_id: str
+    friend_name: str
+    friend_email: Optional[str] = None
+    avatar_url: Optional[str] = None
+    net_balance: float  # Consolidated sum across all shared groups
+    status: str         # "owes_you" | "you_owe" | "settled"
+    shared_group_count: int
+    group_breakdown: list[FriendGroupBalance] = []
+
+
+class FriendBalancesResponse(BaseModel):
+    friends: list[FriendBalanceItem]
+    total_you_are_owed: float
+    total_you_owe: float
+    net_balance: float
 
 
 # ──────────────────────────────────────────────

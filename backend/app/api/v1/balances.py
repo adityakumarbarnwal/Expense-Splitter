@@ -2,6 +2,7 @@
 Balances and Settlements API routes — MongoDB backend.
 
 Routes:
+  GET   /api/v1/balances/friends                — Get consolidated friend-wise balances across all groups
   GET   /api/v1/groups/:id/balances             — Get net balances + suggestions
   GET   /api/v1/groups/:id/settlements          — List settlements
   POST  /api/v1/groups/:id/settlements          — Record a settlement
@@ -12,19 +13,25 @@ import logging
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, status
 from bson import ObjectId
+from pymongo.errors import PyMongoError
 
 from app.core.auth import get_current_user
 from app.db.database import get_database
 from app.models.documents import SettlementDocument
 from app.schemas.all_schemas import (
     CreateSettlementRequest,
+    FriendBalancesResponse,
     GroupBalancesResponse,
     MemberBalanceResponse,
     SettlementResponse,
     SettlementSuggestion,
     UpdateSettlementRequest,
 )
-from app.services.balance_engine import calculate_group_balances, generate_settlement_suggestions
+from app.services.balance_engine import (
+    calculate_friend_balances,
+    calculate_group_balances,
+    generate_settlement_suggestions,
+)
 from app.services.notification_service import notify_group_members
 
 router = APIRouter(tags=["balances"])
@@ -54,13 +61,29 @@ async def _require_member(group: dict, user_id: str) -> None:
 
 
 async def _build_member_name_map(db, member_ids: list[str]) -> dict[str, str]:
+    valid_oids = [ObjectId(uid) for uid in member_ids if ObjectId.is_valid(uid)]
+    if not valid_oids:
+        return {}
     name_map: dict[str, str] = {}
-    for uid in member_ids:
-        if ObjectId.is_valid(uid):
-            u = await db.users.find_one({"_id": ObjectId(uid)}, {"name": 1})
-            if u:
-                name_map[uid] = u["name"]
+    async for u in db.users.find({"_id": {"$in": valid_oids}}, {"name": 1}):
+        name_map[str(u["_id"])] = u["name"]
     return name_map
+
+
+@router.get("/balances/friends", response_model=FriendBalancesResponse)
+async def get_friend_balances(current_user=Depends(get_current_user)):
+    """Get consolidated friend-wise net balances and group breakdowns across all shared groups."""
+    db = get_database()
+    user_id = str(current_user["_id"])
+    try:
+        result = await calculate_friend_balances(db=db, current_user_id=user_id)
+    except PyMongoError as exc:
+        logger.error("DB error calculating friend balances for user %s: %s", user_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database temporarily unavailable. Please try again.",
+        )
+    return FriendBalancesResponse(**result)
 
 
 @router.get("/groups/{group_id}/balances", response_model=GroupBalancesResponse)

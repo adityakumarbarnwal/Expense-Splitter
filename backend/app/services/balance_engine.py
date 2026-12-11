@@ -16,35 +16,28 @@ Negative net = you owe money.
 """
 
 import logging
+from collections import defaultdict
+from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorDatabase
+
+from app.db.database import retry_db_read
 
 logger = logging.getLogger(__name__)
 EPSILON = 0.005  # Amounts smaller than this are treated as zero
 
 
-async def calculate_group_balances(
-    db: AsyncIOMotorDatabase,
-    group_id: str,
+def compute_group_balances_from_docs(
     member_ids: list[str],
     member_names: dict[str, str],  # {user_id: name}
+    expenses: list[dict],
+    settlements: list[dict],
 ) -> dict[str, dict]:
     """
-    Calculate net balances for all group members.
+    Pure balance calculation for a single group from already-fetched docs.
 
-    Returns dict keyed by user_id:
-    {
-        user_id: {
-            "user_id": str,
-            "member_name": str,
-            "total_paid": float,
-            "total_owed": float,
-            "settlements_paid": float,
-            "settlements_received": float,
-            "net_balance": float,
-        }
-    }
+    Formula:
+      net = total_paid - total_owed + settlements_paid - settlements_received
     """
-    # Initialize balance tracking
     balances: dict[str, dict] = {}
     for uid in member_ids:
         balances[uid] = {
@@ -58,7 +51,7 @@ async def calculate_group_balances(
         }
 
     # Process expenses
-    async for expense in db.expenses.find({"group_id": group_id}):
+    for expense in expenses:
         payer_id = expense["payer_id"]
         amount = float(expense["amount"])
 
@@ -72,7 +65,7 @@ async def calculate_group_balances(
                 balances[uid]["total_owed"] += share
 
     # Process settlements
-    async for settlement in db.settlements.find({"group_id": group_id}):
+    for settlement in settlements:
         payer_id = settlement["payer_id"]
         receiver_id = settlement["receiver_id"]
         amount = float(settlement["amount"])
@@ -97,6 +90,33 @@ async def calculate_group_balances(
         data["settlements_received"] = round(data["settlements_received"], 2)
 
     return balances
+
+
+async def calculate_group_balances(
+    db: AsyncIOMotorDatabase,
+    group_id: str,
+    member_ids: list[str],
+    member_names: dict[str, str],  # {user_id: name}
+) -> dict[str, dict]:
+    """
+    Calculate net balances for all group members.
+
+    Returns dict keyed by user_id:
+    {
+        user_id: {
+            "user_id": str,
+            "member_name": str,
+            "total_paid": float,
+            "total_owed": float,
+            "settlements_paid": float,
+            "settlements_received": float,
+            "net_balance": float,
+        }
+    }
+    """
+    expenses = await db.expenses.find({"group_id": group_id}).to_list(10000)
+    settlements = await db.settlements.find({"group_id": group_id}).to_list(10000)
+    return compute_group_balances_from_docs(member_ids, member_names, expenses, settlements)
 
 
 def generate_settlement_suggestions(
@@ -154,3 +174,193 @@ def generate_settlement_suggestions(
             j += 1
 
     return suggestions
+
+
+def compute_friend_balances_from_data(
+    current_user_id: str,
+    groups: list[dict],
+    users_by_id: dict[str, dict],
+    expenses_by_group: dict[str, list[dict]],
+    settlements_by_group: dict[str, list[dict]],
+) -> dict:
+    """
+    Aggregate per-friend net balances across all shared groups.
+
+    For each shared group:
+      1. Compute group member net balances via compute_group_balances_from_docs().
+      2. Derive per-friend net balances in that group via generate_settlement_suggestions().
+         - Friend -> Current User suggestion adds +amount (friend owes you).
+         - Current User -> Friend suggestion subtracts -amount (you owe friend).
+      3. Aggregate each friend's group-wise net balances into their consolidated balance.
+
+    Reuses the exact group balance and settlement suggestion engine so group
+    balances and friend balances are always mathematically consistent.
+    """
+    shared_groups_by_friend: dict[str, set[str]] = defaultdict(set)
+    breakdown_by_friend: dict[str, list[dict]] = defaultdict(list)
+    net_by_friend: dict[str, float] = defaultdict(float)
+
+    for group in groups:
+        gid = str(group["_id"])
+        gname = group.get("name", "Unknown Group")
+        member_ids = group.get("member_ids", [])
+
+        for uid in member_ids:
+            if uid != current_user_id:
+                shared_groups_by_friend[uid].add(gid)
+
+        member_names = {
+            uid: users_by_id.get(uid, {}).get("name", "Unknown")
+            for uid in member_ids
+        }
+
+        group_balances = compute_group_balances_from_docs(
+            member_ids=member_ids,
+            member_names=member_names,
+            expenses=expenses_by_group.get(gid, []),
+            settlements=settlements_by_group.get(gid, []),
+        )
+        suggestions = generate_settlement_suggestions(group_balances)
+
+        per_friend_group_net: dict[str, float] = defaultdict(float)
+        for s in suggestions:
+            amt = float(s["amount"])
+            if s["to_user_id"] == current_user_id and s["from_user_id"] != current_user_id:
+                per_friend_group_net[s["from_user_id"]] += amt
+            elif s["from_user_id"] == current_user_id and s["to_user_id"] != current_user_id:
+                per_friend_group_net[s["to_user_id"]] -= amt
+
+        for fid, raw_net in per_friend_group_net.items():
+            grp_net = round(raw_net, 2)
+            if abs(grp_net) >= EPSILON:
+                shared_groups_by_friend[fid].add(gid)
+                breakdown_by_friend[fid].append({
+                    "group_id": gid,
+                    "group_name": gname,
+                    "net_balance": grp_net,
+                })
+                net_by_friend[fid] += grp_net
+
+    friends_list: list[dict] = []
+    for fid, shared_gids in shared_groups_by_friend.items():
+        user_info = users_by_id.get(fid, {})
+        overall_net = round(net_by_friend.get(fid, 0.0), 2)
+        if abs(overall_net) < EPSILON:
+            overall_net = 0.0
+            status = "settled"
+        elif overall_net > 0:
+            status = "owes_you"
+        else:
+            status = "you_owe"
+
+        # Sort group breakdown by magnitude descending, then group name
+        breakdown = sorted(
+            breakdown_by_friend.get(fid, []),
+            key=lambda b: (-abs(b["net_balance"]), b["group_name"].lower()),
+        )
+
+        friends_list.append({
+            "friend_id": fid,
+            "friend_name": user_info.get("name", "Unknown User"),
+            "friend_email": user_info.get("email"),
+            "avatar_url": user_info.get("avatar_url"),
+            "net_balance": overall_net,
+            "status": status,
+            "shared_group_count": len(shared_gids),
+            "group_breakdown": breakdown,
+        })
+
+    # Non-settled friends first (largest absolute balance first), then settled alphabetically
+    friends_list.sort(
+        key=lambda f: (
+            1 if f["status"] == "settled" else 0,
+            -abs(f["net_balance"]),
+            f["friend_name"].lower(),
+        )
+    )
+
+    total_you_are_owed = round(
+        sum(f["net_balance"] for f in friends_list if f["net_balance"] > EPSILON),
+        2,
+    )
+    total_you_owe = round(
+        sum(abs(f["net_balance"]) for f in friends_list if f["net_balance"] < -EPSILON),
+        2,
+    )
+    overall_net_balance = round(total_you_are_owed - total_you_owe, 2)
+
+    return {
+        "friends": friends_list,
+        "total_you_are_owed": total_you_are_owed,
+        "total_you_owe": total_you_owe,
+        "net_balance": overall_net_balance,
+    }
+
+
+async def calculate_friend_balances(
+    db: AsyncIOMotorDatabase,
+    current_user_id: str,
+) -> dict:
+    """
+    Fetch all groups shared by `current_user_id` using batch queries
+    and compute consolidated friend-wise balances across all groups.
+    """
+    groups = await retry_db_read(
+        lambda: db.groups.find(
+            {"member_ids": current_user_id},
+            sort=[("created_at", -1)],
+        ).to_list(200)
+    )
+
+    if not groups:
+        return {
+            "friends": [],
+            "total_you_are_owed": 0.0,
+            "total_you_owe": 0.0,
+            "net_balance": 0.0,
+        }
+
+    group_ids = [str(g["_id"]) for g in groups]
+    all_member_oids = [
+        ObjectId(uid)
+        for uid in {uid for g in groups for uid in g.get("member_ids", [])}
+        if ObjectId.is_valid(uid)
+    ]
+
+    users_by_id: dict[str, dict] = {}
+    if all_member_oids:
+        users_docs = await retry_db_read(
+            lambda: db.users.find(
+                {"_id": {"$in": all_member_oids}},
+                {"name": 1, "email": 1, "avatar_url": 1},
+            ).to_list(1000)
+        )
+        for u in users_docs:
+            users_by_id[str(u["_id"])] = {
+                "name": u.get("name", "Unknown"),
+                "email": u.get("email"),
+                "avatar_url": u.get("avatar_url"),
+            }
+
+    expenses_docs = await retry_db_read(
+        lambda: db.expenses.find({"group_id": {"$in": group_ids}}).to_list(20000)
+    )
+    settlements_docs = await retry_db_read(
+        lambda: db.settlements.find({"group_id": {"$in": group_ids}}).to_list(20000)
+    )
+
+    expenses_by_group: dict[str, list[dict]] = defaultdict(list)
+    for exp in expenses_docs:
+        expenses_by_group[exp["group_id"]].append(exp)
+
+    settlements_by_group: dict[str, list[dict]] = defaultdict(list)
+    for st in settlements_docs:
+        settlements_by_group[st["group_id"]].append(st)
+
+    return compute_friend_balances_from_data(
+        current_user_id=current_user_id,
+        groups=groups,
+        users_by_id=users_by_id,
+        expenses_by_group=expenses_by_group,
+        settlements_by_group=settlements_by_group,
+    )
