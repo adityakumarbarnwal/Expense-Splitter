@@ -64,6 +64,7 @@ export const authApi = {
   logout: () => apiClient.post('/auth/logout').then((r) => r.data),
   me: () => apiClient.get('/auth/me').then((r) => r.data),
   forgotPassword: (data) => apiClient.post('/auth/forgot-password', data).then((r) => r.data),
+  resendOTP: (data) => apiClient.post('/auth/resend-otp', data).then((r) => r.data),
   verifyOTP: (data) => apiClient.post('/auth/verify-otp', data).then((r) => r.data),
   resetPassword: (data) => apiClient.post('/auth/reset-password', data).then((r) => r.data),
 };

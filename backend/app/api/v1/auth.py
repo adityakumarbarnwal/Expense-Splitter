@@ -6,17 +6,21 @@ POST /api/v1/auth/login           — Login and set cookie
 POST /api/v1/auth/logout          — Clear auth cookie
 GET  /api/v1/auth/me              — Get current user
 POST /api/v1/auth/forgot-password — Request password reset OTP
+POST /api/v1/auth/resend-otp      — Resend password reset OTP (30s cooldown + 5/24h limit)
 POST /api/v1/auth/verify-otp      — Verify OTP and receive reset token
 POST /api/v1/auth/reset-password  — Reset password using reset token
 """
 
+import asyncio
 import logging
+import math
 import secrets
 from datetime import datetime, timedelta, timezone
 
 import bcrypt
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi.responses import JSONResponse
 from jose import JWTError, jwt
 from pymongo.errors import PyMongoError
 
@@ -34,7 +38,9 @@ from app.schemas.all_schemas import (
     ForgotPasswordRequest,
     LoginRequest,
     MessageResponse,
+    OTPIssuanceResponse,
     RegisterRequest,
+    ResendOTPRequest,
     ResetPasswordRequest,
     UserResponse,
     VerifyOTPRequest,
@@ -48,6 +54,39 @@ settings = get_settings()
 
 COOKIE_NAME = "access_token"
 COOKIE_MAX_AGE = 60 * 60 * 24 * 7  # 7 days in seconds
+
+MAX_OTP_REQUESTS_24H = 5
+OTP_WINDOW_HOURS = 24
+OTP_RESEND_COOLDOWN_SECONDS = 30
+OTP_EXPIRE_MINUTES = 10
+OTP_PURPOSE_PASSWORD_RESET = "password_reset"
+
+_otp_email_locks: dict[str, asyncio.Lock] = {}
+
+
+def _get_otp_lock(email: str) -> asyncio.Lock:
+    lock = _otp_email_locks.get(email)
+    if lock is None:
+        lock = asyncio.Lock()
+        _otp_email_locks[email] = lock
+    return lock
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _format_wait_time(seconds: int) -> str:
+    if seconds >= 3600:
+        hours = seconds // 3600
+        mins = (seconds % 3600) // 60
+        return f"{hours}h {mins}m" if mins else f"{hours}h"
+    if seconds >= 60:
+        mins = math.ceil(seconds / 60)
+        return f"{mins}m"
+    return f"{max(1, seconds)}s"
 
 
 def _user_to_response(user: dict) -> UserResponse:
@@ -218,130 +257,262 @@ async def get_me(current_user=Depends(get_current_user)):
     return _user_to_response(current_user)
 
 
-@router.post("/forgot-password", response_model=MessageResponse)
-async def forgot_password(data: ForgotPasswordRequest):
+async def _issue_password_reset_otp(email_raw: str, is_resend: bool = False):
     """
-    Request password reset OTP.
+    Shared OTP issuance handler for forgot-password and resend-otp.
 
-    - Normalizes email to lowercase
-    - Returns SAME generic message whether email exists or not (privacy)
-    - Rate limits: max 3 OTP requests per 5 minutes per email
-    - Generates cryptographically secure 6-digit OTP
-    - Stores ONLY the bcrypt hash — never the plaintext OTP
-    - Awaits email delivery; deletes OTP from DB if delivery fails
-    - If MAIL_ENABLED=False, returns generic message without storing OTP
+    Enforces:
+    - Privacy-preserving generic response when email is not registered (no email/OTP sent)
+    - Rolling 24-hour limit of at most 5 successful OTP requests per email
+    - 30-second server-side resend cooldown on resend requests
+    - Per-email lock + post-insert audit count check to prevent concurrent bypass
+    - Failed email delivery deletes reserved audit slot & never replaces previous valid OTP
+    - Reveals remaining_attempts ONLY when <= 3 remain (None when 4 or 5 remain)
     """
     db = get_database()
-    email = data.email.lower().strip()
+    email = email_raw.lower().strip()
     generic_message = "If an account exists for this email, a password-reset OTP has been sent."
 
-    # Privacy: same response whether email is registered or not.
-    # Uses retry_db_read because this is the first query after a potentially
-    # long idle period — the most likely place for a stale-connection timeout.
-    try:
-        user = await retry_db_read(
-            lambda: db.users.find_one({"email": email})
-        )
-    except PyMongoError as e:
-        logger.error("DB error during forgot-password lookup: %s", e)
-        # Return generic message — don't reveal DB state to caller
-        return MessageResponse(message=generic_message)
-
-    if not user:
-        logger.info("Password reset requested for non-registered email (not revealing to caller)")
-        return MessageResponse(message=generic_message)
-
-    # If email is disabled, log and return generic message — do NOT store an OTP
-    if not settings.mail_enabled:
-        logger.warning(
-            "MAIL_ENABLED=False — OTP not generated for %s. "
-            "Set MAIL_ENABLED=True and configure SMTP to enable password reset emails.",
-            email,
-        )
-        return MessageResponse(message=generic_message)
-
-    # Rate limiting: count OTPs created in last 5 minutes for this email
-    five_mins_ago = datetime.now(timezone.utc) - timedelta(minutes=5)
-    try:
-        otp_count = await db.password_reset_otps.count_documents({
-            "email": email,
-            "created_at": {"$gte": five_mins_ago},
-        })
-        audit_count = await db.password_reset_audit.count_documents({
-            "email": email,
-            "created_at": {"$gte": five_mins_ago},
-        })
-    except PyMongoError as e:
-        logger.error("DB error during OTP rate-limit check: %s", e)
-        return MessageResponse(message=generic_message)
-
-    if max(otp_count, audit_count) >= 3:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many OTP requests. Please wait before trying again.",
-        )
-
-    # Record in audit collection (rate-limiting survives OTP deletion)
-    try:
-        await db.password_reset_audit.insert_one({
-            "email": email,
-            "created_at": datetime.now(timezone.utc),
-        })
-    except PyMongoError as e:
-        logger.error("DB error writing OTP audit entry: %s", e)
-        return MessageResponse(message=generic_message)
-
-    # Generate cryptographically secure 6-digit OTP
-    otp_val = secrets.randbelow(1000000)
-    otp_str = f"{otp_val:06d}"
-
-    # Store ONLY the bcrypt hash — never log or return the plaintext OTP
-    otp_hash = bcrypt.hashpw(otp_str.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
-
-    # Invalidate any previous unused OTPs for this email
-    try:
-        await db.password_reset_otps.delete_many({"email": email})
-    except PyMongoError:
-        pass  # Non-critical — the new OTP will supersede the old one
-
-    # Persist new OTP (expires in 10 minutes)
-    now = datetime.now(timezone.utc)
-    otp_doc = {
-        "email": email,
-        "otp_hash": otp_hash,
-        "expires_at": now + timedelta(minutes=10),
-        "used": False,
-        "attempts": 0,
-        "created_at": now,
-    }
-    try:
-        inserted = await db.password_reset_otps.insert_one(otp_doc)
-        otp_id = inserted.inserted_id
-    except PyMongoError as e:
-        logger.error("DB error storing OTP: %s", e)
-        return MessageResponse(message=generic_message)
-
-    # Send OTP email — AWAITED so failures are caught here, not silently dropped
-    email_sent = await send_password_reset_otp_email(
-        to_email=email,
-        to_name=user.get("name", "User"),
-        otp=otp_str,
-    )
-
-    if not email_sent:
-        # Clean up the OTP so it cannot be used without the email being delivered
+    async with _get_otp_lock(email):
+        # 1. Registered user lookup
         try:
-            await db.password_reset_otps.delete_one({"_id": otp_id})
-        except PyMongoError:
-            pass
-        logger.error(
-            "OTP email delivery failed for %s — OTP invalidated to prevent phantom reset tokens",
-            email,
-        )
-        return MessageResponse(message=generic_message)
+            user = await retry_db_read(
+                lambda: db.users.find_one({"email": email})
+            )
+        except PyMongoError as e:
+            logger.error("DB error during OTP user lookup: %s", e)
+            if is_resend:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Database temporarily unavailable. Please try again.",
+                )
+            return OTPIssuanceResponse(
+                message=generic_message,
+                resend_cooldown_seconds=OTP_RESEND_COOLDOWN_SECONDS,
+                remaining_attempts=None,
+            )
 
-    logger.info("Password reset OTP generated and email dispatched for %s", email)
-    return MessageResponse(message=generic_message)
+        if not user:
+            logger.info("Password reset OTP requested for non-registered email (not revealing to caller)")
+            return OTPIssuanceResponse(
+                message=generic_message,
+                resend_cooldown_seconds=OTP_RESEND_COOLDOWN_SECONDS,
+                remaining_attempts=None,
+            )
+
+        # 2. Mail-enabled guard
+        if not settings.mail_enabled:
+            logger.warning(
+                "MAIL_ENABLED=False — OTP not generated for %s. "
+                "Set MAIL_ENABLED=True and configure SMTP to enable password reset emails.",
+                email,
+            )
+            if is_resend:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Email delivery is currently unavailable. Please try again later.",
+                )
+            return OTPIssuanceResponse(
+                message=generic_message,
+                resend_cooldown_seconds=OTP_RESEND_COOLDOWN_SECONDS,
+                remaining_attempts=None,
+            )
+
+        # 3. Rolling 24-hour rate limit & 30-second resend cooldown
+        now = datetime.now(timezone.utc)
+        window_start = now - timedelta(hours=OTP_WINDOW_HOURS)
+        audit_query = {
+            "email": email,
+            "purpose": {"$in": [OTP_PURPOSE_PASSWORD_RESET, None]},
+            "created_at": {"$gte": window_start},
+        }
+        try:
+            recent_audits = await retry_db_read(
+                lambda: db.password_reset_audit.find(
+                    audit_query,
+                    sort=[("created_at", 1)],
+                ).to_list(20)
+            )
+        except PyMongoError as e:
+            logger.error("DB error during OTP rate-limit check: %s", e)
+            if is_resend:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Database temporarily unavailable. Please try again.",
+                )
+            return OTPIssuanceResponse(
+                message=generic_message,
+                resend_cooldown_seconds=OTP_RESEND_COOLDOWN_SECONDS,
+                remaining_attempts=None,
+            )
+
+        if len(recent_audits) >= MAX_OTP_REQUESTS_24H:
+            oldest_ts = _ensure_utc(recent_audits[0]["created_at"])
+            next_available = oldest_ts + timedelta(hours=OTP_WINDOW_HOURS)
+            retry_after = max(1, int((next_available - now).total_seconds()))
+            wait_str = _format_wait_time(retry_after)
+            return JSONResponse(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                content={
+                    "detail": (
+                        "You have reached the maximum OTP request limit. "
+                        f"Please try again after your previous requests expire (available in {wait_str})."
+                    ),
+                    "code": "OTP_MAX_LIMIT_REACHED",
+                    "remaining_attempts": 0,
+                    "retry_after_seconds": retry_after,
+                    "resend_cooldown_seconds": 0,
+                },
+            )
+
+        if is_resend and recent_audits:
+            latest_ts = _ensure_utc(recent_audits[-1]["created_at"])
+            elapsed = (now - latest_ts).total_seconds()
+            if elapsed < OTP_RESEND_COOLDOWN_SECONDS:
+                cooldown_left = max(1, int(math.ceil(OTP_RESEND_COOLDOWN_SECONDS - elapsed)))
+                actual_remaining = max(0, MAX_OTP_REQUESTS_24H - len(recent_audits))
+                visible_remaining = actual_remaining if actual_remaining <= 3 else None
+                return JSONResponse(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    content={
+                        "detail": f"Please wait {cooldown_left}s before requesting another OTP.",
+                        "code": "OTP_COOLDOWN_ACTIVE",
+                        "remaining_attempts": visible_remaining,
+                        "resend_cooldown_seconds": cooldown_left,
+                    },
+                )
+
+        # 4. Reserve audit slot atomically before sending email (cleaned up on failure)
+        audit_id = None
+        try:
+            audit_res = await db.password_reset_audit.insert_one({
+                "email": email,
+                "purpose": OTP_PURPOSE_PASSWORD_RESET,
+                "created_at": now,
+            })
+            audit_id = audit_res.inserted_id
+            # Multi-worker race guard: verify total in window did not exceed MAX
+            total_after_insert = await db.password_reset_audit.count_documents(audit_query)
+            if total_after_insert > MAX_OTP_REQUESTS_24H:
+                await db.password_reset_audit.delete_one({"_id": audit_id})
+                oldest_ts = _ensure_utc(recent_audits[0]["created_at"]) if recent_audits else now
+                retry_after = max(1, int(((oldest_ts + timedelta(hours=OTP_WINDOW_HOURS)) - now).total_seconds()))
+                wait_str = _format_wait_time(retry_after)
+                return JSONResponse(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    content={
+                        "detail": (
+                            "You have reached the maximum OTP request limit. "
+                            f"Please try again after your previous requests expire (available in {wait_str})."
+                        ),
+                        "code": "OTP_MAX_LIMIT_REACHED",
+                        "remaining_attempts": 0,
+                        "retry_after_seconds": retry_after,
+                        "resend_cooldown_seconds": 0,
+                    },
+                )
+        except PyMongoError as e:
+            logger.error("DB error reserving OTP audit entry: %s", e)
+            if is_resend:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Database temporarily unavailable. Please try again.",
+                )
+            return OTPIssuanceResponse(
+                message=generic_message,
+                resend_cooldown_seconds=OTP_RESEND_COOLDOWN_SECONDS,
+                remaining_attempts=None,
+            )
+
+        # 5. Generate cryptographically secure 6-digit OTP & hash
+        otp_val = secrets.randbelow(1_000_000)
+        otp_str = f"{otp_val:06d}"
+        otp_hash = bcrypt.hashpw(otp_str.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+        # 6. Send OTP email FIRST — failed delivery will not invalidate existing active OTP
+        #    and will release the reserved audit slot so failed attempts aren't charged.
+        email_sent = await send_password_reset_otp_email(
+            to_email=email,
+            to_name=user.get("name", "User"),
+            otp=otp_str,
+        )
+
+        if not email_sent:
+            try:
+                if audit_id is not None:
+                    await db.password_reset_audit.delete_one({"_id": audit_id})
+            except PyMongoError:
+                pass
+            logger.error("OTP email delivery failed for %s — audit slot released", email)
+            if is_resend:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Failed to send OTP email. Your attempt was not consumed — please try again.",
+                )
+            return OTPIssuanceResponse(
+                message=generic_message,
+                resend_cooldown_seconds=OTP_RESEND_COOLDOWN_SECONDS,
+                remaining_attempts=None,
+            )
+
+        # 7. Email succeeded — replace previous active OTPs with the new OTP
+        try:
+            await db.password_reset_otps.delete_many({
+                "email": email,
+                "used": False,
+                "purpose": {"$in": [OTP_PURPOSE_PASSWORD_RESET, None]},
+            })
+            otp_doc = {
+                "email": email,
+                "purpose": OTP_PURPOSE_PASSWORD_RESET,
+                "otp_hash": otp_hash,
+                "expires_at": now + timedelta(minutes=OTP_EXPIRE_MINUTES),
+                "used": False,
+                "attempts": 0,
+                "created_at": now,
+            }
+            await db.password_reset_otps.insert_one(otp_doc)
+        except PyMongoError as e:
+            logger.error("DB error persisting new OTP for %s: %s", email, e)
+            if is_resend:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Database error storing OTP. Please try again.",
+                )
+            return OTPIssuanceResponse(
+                message=generic_message,
+                resend_cooldown_seconds=OTP_RESEND_COOLDOWN_SECONDS,
+                remaining_attempts=None,
+            )
+
+        used_count = len(recent_audits) + 1
+        actual_remaining = max(0, MAX_OTP_REQUESTS_24H - used_count)
+        visible_remaining = actual_remaining if actual_remaining <= 3 else None
+
+        retry_after_seconds = None
+        if actual_remaining == 0:
+            oldest_ts = _ensure_utc(recent_audits[0]["created_at"]) if recent_audits else now
+            retry_after_seconds = max(1, int(((oldest_ts + timedelta(hours=OTP_WINDOW_HOURS)) - now).total_seconds()))
+
+        logger.info("Password reset OTP generated and email dispatched for %s (used=%d/%d)", email, used_count, MAX_OTP_REQUESTS_24H)
+        return OTPIssuanceResponse(
+            message="A new verification code has been sent to your email." if is_resend else generic_message,
+            resend_cooldown_seconds=OTP_RESEND_COOLDOWN_SECONDS,
+            remaining_attempts=visible_remaining,
+            retry_after_seconds=retry_after_seconds,
+        )
+
+
+@router.post("/forgot-password", response_model=OTPIssuanceResponse)
+async def forgot_password(data: ForgotPasswordRequest):
+    """Request initial password reset OTP (counts toward 5/24h rolling limit)."""
+    return await _issue_password_reset_otp(data.email, is_resend=False)
+
+
+@router.post("/resend-otp", response_model=OTPIssuanceResponse)
+async def resend_otp(data: ResendOTPRequest):
+    """Resend password reset OTP (enforces 30s cooldown + 5/24h rolling limit)."""
+    return await _issue_password_reset_otp(data.email, is_resend=True)
 
 
 @router.post("/verify-otp", response_model=VerifyOTPResponse)
@@ -359,7 +530,14 @@ async def verify_otp(data: VerifyOTPRequest):
 
     try:
         otp_doc = await retry_db_read(
-            lambda: db.password_reset_otps.find_one({"email": email, "used": False})
+            lambda: db.password_reset_otps.find_one(
+                {
+                    "email": email,
+                    "used": False,
+                    "purpose": {"$in": [OTP_PURPOSE_PASSWORD_RESET, None]},
+                },
+                sort=[("created_at", -1)],
+            )
         )
     except PyMongoError as e:
         logger.error("DB error during OTP verification: %s", e)

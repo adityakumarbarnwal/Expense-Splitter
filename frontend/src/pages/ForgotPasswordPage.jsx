@@ -1,8 +1,21 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
-import { Eye, EyeOff, KeyRound, Mail, ArrowRight, ArrowLeft, CheckCircle2 } from 'lucide-react';
+import { Eye, EyeOff, KeyRound, Mail, ArrowRight, ArrowLeft, CheckCircle2, RefreshCw } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { authApi } from '../services/api';
+
+function formatWaitDuration(seconds) {
+  if (!seconds || seconds <= 0) return '';
+  if (seconds >= 3600) {
+    const hrs = Math.floor(seconds / 3600);
+    const mins = Math.floor((seconds % 3600) / 60);
+    return mins > 0 ? `${hrs}h ${mins}m` : `${hrs}h`;
+  }
+  if (seconds >= 60) {
+    return `${Math.ceil(seconds / 60)}m`;
+  }
+  return `${seconds}s`;
+}
 
 export default function ForgotPasswordPage() {
   const [step, setStep] = useState(1); // 1: Email, 2: OTP, 3: New Password, 4: Done
@@ -14,27 +27,116 @@ export default function ForgotPasswordPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [resending, setResending] = useState(false);
+  const [resendCooldown, setResendCooldown] = useState(0);
+  const [remainingAttempts, setRemainingAttempts] = useState(null);
+  const [retryAfterSeconds, setRetryAfterSeconds] = useState(null);
+  const [resendFeedback, setResendFeedback] = useState(null);
   const [error, setError] = useState(null);
+  const otpInputRef = useRef(null);
+
+  // Clear OTP input on mount and on browser bfcache revisit (pageshow)
+  useEffect(() => {
+    setOtp('');
+    const handlePageShow = () => {
+      setOtp('');
+      setError(null);
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => window.removeEventListener('pageshow', handlePageShow);
+  }, []);
+
+  // Clear OTP input & focus cleanly whenever entering Step 2
+  useEffect(() => {
+    if (step === 2) {
+      setOtp('');
+      setError(null);
+      otpInputRef.current?.focus();
+    }
+  }, [step]);
+
+  // 30-second resend countdown timer
+  useEffect(() => {
+    if (step !== 2 || resendCooldown <= 0) return undefined;
+    const timer = setInterval(() => {
+      setResendCooldown((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [step, resendCooldown]);
 
   // Step 1: Request OTP
   const handleSendOTP = async (e) => {
     e.preventDefault();
+    if (submitting) return;
     if (!email.trim()) {
       toast.error('Please enter your email address');
       return;
     }
     setSubmitting(true);
     setError(null);
+    setResendFeedback(null);
     try {
-      await authApi.forgotPassword({ email: email.trim() });
+      const res = await authApi.forgotPassword({ email: email.trim() });
+      setOtp('');
+      setResendCooldown(res?.resend_cooldown_seconds ?? 30);
+      setRemainingAttempts(
+        res?.remaining_attempts !== undefined ? res.remaining_attempts : null
+      );
+      setRetryAfterSeconds(res?.retry_after_seconds ?? null);
       toast.success('Verification code sent to your email');
       setStep(2);
     } catch (err) {
+      const errData = err.response?.data;
+      if (errData?.remaining_attempts !== undefined) {
+        setRemainingAttempts(errData.remaining_attempts);
+      }
+      if (errData?.retry_after_seconds !== undefined) {
+        setRetryAfterSeconds(errData.retry_after_seconds);
+      }
       const msg = err.message || 'Failed to send reset code';
       setError(msg);
       toast.error(msg);
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  // Resend OTP
+  const handleResendOTP = async () => {
+    if (resending || submitting || resendCooldown > 0 || remainingAttempts === 0) {
+      return;
+    }
+    setResending(true);
+    setError(null);
+    setResendFeedback(null);
+    try {
+      const res = await authApi.resendOTP({ email: email.trim() });
+      setOtp('');
+      setResendCooldown(res?.resend_cooldown_seconds ?? 30);
+      setRemainingAttempts(
+        res?.remaining_attempts !== undefined ? res.remaining_attempts : null
+      );
+      setRetryAfterSeconds(res?.retry_after_seconds ?? null);
+      const successMsg = res?.message || 'A new verification code has been sent to your email.';
+      setResendFeedback({ type: 'success', text: successMsg });
+      toast.success('New verification code sent to your email');
+      otpInputRef.current?.focus();
+    } catch (err) {
+      const errData = err.response?.data;
+      if (errData?.remaining_attempts !== undefined) {
+        setRemainingAttempts(errData.remaining_attempts);
+      }
+      if (typeof errData?.resend_cooldown_seconds === 'number' && errData.resend_cooldown_seconds > 0) {
+        setResendCooldown(errData.resend_cooldown_seconds);
+      }
+      if (errData?.retry_after_seconds !== undefined) {
+        setRetryAfterSeconds(errData.retry_after_seconds);
+      }
+      const msg = err.message || 'Failed to resend OTP';
+      setResendFeedback({ type: 'error', text: msg });
+      toast.error(msg);
+    } finally {
+      setResending(false);
     }
   };
 
@@ -189,7 +291,12 @@ export default function ForgotPasswordPage() {
                   <label className="label" htmlFor="otp">Verification Code</label>
                   <button
                     type="button"
-                    onClick={() => { setStep(1); setError(null); }}
+                    onClick={() => {
+                      setStep(1);
+                      setOtp('');
+                      setError(null);
+                      setResendFeedback(null);
+                    }}
                     className="text-xs text-brand-600 hover:underline mb-1"
                   >
                     Change email
@@ -197,8 +304,12 @@ export default function ForgotPasswordPage() {
                 </div>
                 <div className="relative">
                   <input
+                    ref={otpInputRef}
                     id="otp"
+                    name="otp-verification-code"
                     type="text"
+                    inputMode="numeric"
+                    autoComplete="off"
                     pattern="[0-9]{6}"
                     maxLength={6}
                     value={otp}
@@ -209,6 +320,78 @@ export default function ForgotPasswordPage() {
                     autoFocus
                   />
                   <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                </div>
+
+                {/* Resend OTP + 30s countdown + remaining attempts (only when <= 3) */}
+                <div className="mt-3 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-slate-500">Didn&apos;t receive the code?</span>
+                    {remainingAttempts === 0 ? (
+                      <button
+                        type="button"
+                        disabled
+                        className="font-semibold text-slate-400 cursor-not-allowed"
+                      >
+                        Limit reached
+                      </button>
+                    ) : resending ? (
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-brand-600">
+                        <span className="w-3 h-3 border-2 border-brand-200 border-t-brand-600 rounded-full animate-spin" />
+                        Resending OTP...
+                      </span>
+                    ) : resendCooldown > 0 ? (
+                      <button
+                        type="button"
+                        disabled
+                        className="font-semibold text-slate-400 cursor-not-allowed tabular-nums"
+                      >
+                        Resend OTP in {resendCooldown}s
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleResendOTP}
+                        className="inline-flex items-center gap-1 font-bold text-brand-600 hover:text-brand-700 hover:underline transition-colors"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        Resend OTP
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Remaining attempts notice: ONLY shown when <= 3 remain */}
+                  {remainingAttempts !== null && remainingAttempts <= 3 && remainingAttempts > 0 && (
+                    <p
+                      data-testid="remaining-otp-attempts"
+                      className="text-xs font-medium text-amber-700 bg-amber-50/90 border border-amber-200/80 rounded-lg px-3 py-1.5"
+                    >
+                      {remainingAttempts === 1
+                        ? 'Only 1 OTP request remaining in the last 24 hours.'
+                        : `${remainingAttempts} OTP requests remaining in the last 24 hours.`}
+                    </p>
+                  )}
+
+                  {remainingAttempts === 0 && (
+                    <p
+                      data-testid="otp-max-limit-notice"
+                      className="text-xs font-medium text-red-600 bg-red-50/90 border border-red-200/80 rounded-lg px-3 py-2"
+                    >
+                      You have reached the maximum OTP request limit. Please try again after your previous requests expire
+                      {retryAfterSeconds ? ` (available in ${formatWaitDuration(retryAfterSeconds)})` : ''}.
+                    </p>
+                  )}
+
+                  {resendFeedback && (
+                    <p
+                      className={`text-xs font-medium rounded-lg px-3 py-1.5 border ${
+                        resendFeedback.type === 'success'
+                          ? 'text-emerald-700 bg-emerald-50/90 border-emerald-200/80'
+                          : 'text-red-600 bg-red-50/90 border-red-200/80'
+                      }`}
+                    >
+                      {resendFeedback.text}
+                    </p>
+                  )}
                 </div>
               </div>
 

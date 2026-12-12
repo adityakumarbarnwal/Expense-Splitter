@@ -255,10 +255,15 @@ async def _create_indexes(db: AsyncIOMotorDatabase) -> None:
         ),
     ])
 
-    # Password reset audit: rate-limit query {email, created_at}
+    # Password reset audit: rate-limit query {email, created_at} + 24h TTL cleanup
     await db.password_reset_audit.create_indexes([
         IndexModel(
             [("email", ASCENDING), ("created_at", DESCENDING)],
             name="idx_audit_email_date",
+        ),
+        IndexModel(
+            [("created_at", ASCENDING)],
+            name="idx_audit_ttl",
+            expireAfterSeconds=86400,  # Auto-delete records older than 24 hours
         ),
     ])
