@@ -1,8 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { useParams, Link, NavLink, Outlet } from 'react-router-dom';
+import { useParams, Link, useNavigate } from 'react-router-dom';
 import {
-  Plus, Trash2, Receipt, BarChart3, UserPlus, Pencil, Check, X,
-  Users, BarChart2, Sparkles, ChevronRight
+  Trash2, Receipt, BarChart3, UserPlus, Pencil, Check, X,
+  Users, BarChart2, ChevronRight, LogOut, AlertTriangle, ArrowRight
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { groupsApi } from '../services/api';
@@ -25,6 +25,7 @@ function getAvatarColor(name) {
 
 export default function GroupDetailPage() {
   const { groupId } = useParams();
+  const navigate = useNavigate();
   const { user } = useAuth();
   const [group, setGroup] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -37,6 +38,9 @@ export default function GroupDetailPage() {
   const [editingName, setEditingName] = useState(false);
   const [newGroupName, setNewGroupName] = useState('');
   const [renamingGroup, setRenamingGroup] = useState(false);
+
+  const [checkingLeave, setCheckingLeave] = useState(false);
+  const [leaveBlocker, setLeaveBlocker] = useState(null);
 
   const fetchGroup = async () => {
     try {
@@ -69,16 +73,69 @@ export default function GroupDetailPage() {
     }
   };
 
+  const handleLeaveGroup = async () => {
+    if (!user?.id || checkingLeave) return;
+    setCheckingLeave(true);
+    setLeaveBlocker(null);
+    try {
+      const status = await groupsApi.getLeaveStatus(groupId);
+      if (!status.can_leave) {
+        if (status.is_creator) {
+          toast.error('Group creators cannot leave the group.');
+          return;
+        }
+        const msg =
+          'You cannot leave this group because you still have outstanding balances. ' +
+          'Please settle all pending amounts with the group members before leaving.';
+        setLeaveBlocker({
+          isSelf: true,
+          detail: msg,
+          outstanding_balances: status.outstanding_balances || [],
+        });
+        toast.error('Please settle outstanding balances before leaving');
+        return;
+      }
+
+      if (!window.confirm(`Leave "${group.name}"?`)) return;
+      await groupsApi.removeMember(groupId, user.id);
+      toast.success(`You left "${group.name}"`);
+      navigate('/groups');
+    } catch (err) {
+      const balances = err.response?.data?.outstanding_balances;
+      if (balances?.length) {
+        setLeaveBlocker({
+          isSelf: true,
+          detail: err.message,
+          outstanding_balances: balances,
+        });
+      }
+      toast.error(err.message || 'Unable to leave group');
+    } finally {
+      setCheckingLeave(false);
+    }
+  };
+
   const handleRemoveMember = async (member) => {
-    const msg = member.id === user?.id
-      ? 'Remove yourself from this group?'
-      : `Remove ${member.name} from the group?`;
-    if (!window.confirm(msg)) return;
+    if (member.id === user?.id) {
+      await handleLeaveGroup();
+      return;
+    }
+    if (!window.confirm(`Remove ${member.name} from the group?`)) return;
+    setLeaveBlocker(null);
     try {
       await groupsApi.removeMember(groupId, member.id);
       toast.success(`${member.name} removed`);
       fetchGroup();
     } catch (err) {
+      const balances = err.response?.data?.outstanding_balances;
+      if (balances?.length) {
+        setLeaveBlocker({
+          isSelf: false,
+          targetName: member.name,
+          detail: err.message,
+          outstanding_balances: balances,
+        });
+      }
       toast.error(err.message);
     }
   };
@@ -198,22 +255,112 @@ export default function GroupDetailPage() {
           </div>
         </div>
 
-        {/* Quick nav tabs */}
-        <div className="flex gap-2 mt-5 pt-5 border-t border-slate-100/60 flex-wrap">
-          {navItems.map(item => (
-            <Link
-              key={item.to}
-              to={item.to}
-              className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold
-                         bg-white/60 hover:bg-brand-50 border border-slate-100 hover:border-brand-200
-                         text-slate-600 hover:text-brand-700 transition-all"
+        {/* Quick nav tabs + Leave Group */}
+        <div className="flex items-center justify-between gap-2 mt-5 pt-5 border-t border-slate-100/60 flex-wrap">
+          <div className="flex gap-2 flex-wrap">
+            {navItems.map(item => (
+              <Link
+                key={item.to}
+                to={item.to}
+                className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold
+                           bg-white/60 hover:bg-brand-50 border border-slate-100 hover:border-brand-200
+                           text-slate-600 hover:text-brand-700 transition-all"
+              >
+                {item.icon}
+                {item.label}
+              </Link>
+            ))}
+          </div>
+
+          {user && group.created_by !== user.id && (
+            <button
+              type="button"
+              onClick={handleLeaveGroup}
+              disabled={checkingLeave}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-sm font-semibold
+                         bg-red-50/80 hover:bg-red-100 border border-red-200/80
+                         text-red-600 transition-all disabled:opacity-50"
             >
-              {item.icon}
-              {item.label}
-            </Link>
-          ))}
+              <LogOut className="w-4 h-4" />
+              {checkingLeave ? 'Checking balances...' : 'Leave Group'}
+            </button>
+          )}
         </div>
       </div>
+
+      {/* Outstanding Balances Leave Blocker */}
+      {leaveBlocker && (
+        <div
+          role="alert"
+          className="glass-card p-5 border border-orange-200/80 bg-orange-50/40 space-y-4 fade-up"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-xl bg-orange-100 flex items-center justify-center flex-shrink-0 mt-0.5">
+                <AlertTriangle className="w-5 h-5 text-orange-600" />
+              </div>
+              <div>
+                <h3 className="font-bold text-slate-900 text-sm">
+                  {leaveBlocker.isSelf
+                    ? 'Cannot leave group with unsettled balances'
+                    : `Cannot remove ${leaveBlocker.targetName}`}
+                </h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  {leaveBlocker.detail}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setLeaveBlocker(null)}
+              className="p-1 text-slate-400 hover:text-slate-600 rounded-lg hover:bg-white/60 transition-colors"
+              aria-label="Dismiss alert"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {leaveBlocker.outstanding_balances?.length > 0 && (
+            <div className="space-y-2 pl-12">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                Pending settlements in {group.name}
+              </p>
+              <ul className="space-y-1.5">
+                {leaveBlocker.outstanding_balances.map((item) => {
+                  const isYouOwe = item.direction === 'you_owe';
+                  return (
+                    <li
+                      key={item.member_id}
+                      className="flex items-center justify-between px-3 py-2 rounded-xl bg-white/80 border border-slate-100 text-sm"
+                    >
+                      <span className="font-semibold text-slate-800">{item.member_name}</span>
+                      <span
+                        className={`font-bold ${
+                          isYouOwe ? 'text-orange-600' : 'text-emerald-600'
+                        }`}
+                      >
+                        {isYouOwe
+                          ? `${leaveBlocker.isSelf ? 'You owe' : `${leaveBlocker.targetName} owes`} ₹${Number(item.amount).toFixed(2)}`
+                          : `${leaveBlocker.isSelf ? 'Owes you' : `Owes ${leaveBlocker.targetName}`} ₹${Number(item.amount).toFixed(2)}`}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
+
+          <div className="pl-12 pt-1 flex items-center gap-3">
+            <Link
+              to={`/groups/${groupId}/balances`}
+              className="btn-primary text-xs py-2 px-3.5 inline-flex items-center gap-1.5"
+            >
+              Go to Balances & Settle
+              <ArrowRight className="w-3.5 h-3.5" />
+            </Link>
+          </div>
+        </div>
+      )}
 
       {/* Members Section */}
       <div className="glass-card p-6">
@@ -290,14 +437,31 @@ export default function GroupDetailPage() {
                       <p className="text-xs text-slate-400">{member.email}</p>
                     </div>
                   </div>
-                  <button
-                    onClick={() => handleRemoveMember(member)}
-                    className="p-1.5 text-slate-200 hover:text-red-500 hover:bg-red-50
-                               rounded-lg transition-colors"
-                    title={`Remove ${member.name}`}
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  {member.id === group.created_by ? (
+                    <span className="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-full bg-slate-100 text-slate-500">
+                      Creator
+                    </span>
+                  ) : isYou ? (
+                    <button
+                      onClick={handleLeaveGroup}
+                      disabled={checkingLeave}
+                      className="flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-red-500 hover:bg-red-50
+                                 rounded-lg transition-colors disabled:opacity-50"
+                      title="Leave group"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      Leave
+                    </button>
+                  ) : (
+                    <button
+                      onClick={() => handleRemoveMember(member)}
+                      className="p-1.5 text-slate-200 hover:text-red-500 hover:bg-red-50
+                                 rounded-lg transition-colors"
+                      title={`Remove ${member.name}`}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </li>
               );
             })}

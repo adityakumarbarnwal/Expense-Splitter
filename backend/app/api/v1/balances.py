@@ -31,6 +31,7 @@ from app.services.balance_engine import (
     calculate_friend_balances,
     calculate_group_balances,
     generate_settlement_suggestions,
+    get_group_lock,
 )
 from app.services.notification_service import notify_group_members
 
@@ -167,36 +168,38 @@ async def record_settlement(
     """Record a debt settlement between two group members."""
     db = get_database()
     user_id = str(current_user["_id"])
-    group = await _get_group_or_404(db, group_id)
-    await _require_member(group, user_id)
 
-    member_ids = group.get("member_ids", [])
+    async with get_group_lock(group_id):
+        group = await _get_group_or_404(db, group_id)
+        await _require_member(group, user_id)
 
-    if data.payer_id not in member_ids:
-        raise HTTPException(status_code=400, detail="Payer is not a group member.")
-    if data.receiver_id not in member_ids:
-        raise HTTPException(status_code=400, detail="Receiver is not a group member.")
+        member_ids = group.get("member_ids", [])
 
-    # Fetch user names
-    payer_user = await db.users.find_one({"_id": ObjectId(data.payer_id)}, {"name": 1}) if ObjectId.is_valid(data.payer_id) else None
-    receiver_user = await db.users.find_one({"_id": ObjectId(data.receiver_id)}, {"name": 1}) if ObjectId.is_valid(data.receiver_id) else None
+        if data.payer_id not in member_ids:
+            raise HTTPException(status_code=400, detail="Payer is not a group member.")
+        if data.receiver_id not in member_ids:
+            raise HTTPException(status_code=400, detail="Receiver is not a group member.")
 
-    if not payer_user or not receiver_user:
-        raise HTTPException(status_code=404, detail="Could not find payer or receiver user.")
+        # Fetch user names
+        payer_user = await db.users.find_one({"_id": ObjectId(data.payer_id)}, {"name": 1}) if ObjectId.is_valid(data.payer_id) else None
+        receiver_user = await db.users.find_one({"_id": ObjectId(data.receiver_id)}, {"name": 1}) if ObjectId.is_valid(data.receiver_id) else None
 
-    settlement_doc = SettlementDocument(
-        group_id=group_id,
-        payer_id=data.payer_id,
-        payer_name=payer_user["name"],
-        receiver_id=data.receiver_id,
-        receiver_name=receiver_user["name"],
-        amount=data.amount,
-        note=data.note,
-        created_by=user_id,
-    )
+        if not payer_user or not receiver_user:
+            raise HTTPException(status_code=404, detail="Could not find payer or receiver user.")
 
-    result = await db.settlements.insert_one(settlement_doc.to_dict())
-    settlement = await db.settlements.find_one({"_id": result.inserted_id})
+        settlement_doc = SettlementDocument(
+            group_id=group_id,
+            payer_id=data.payer_id,
+            payer_name=payer_user["name"],
+            receiver_id=data.receiver_id,
+            receiver_name=receiver_user["name"],
+            amount=data.amount,
+            note=data.note,
+            created_by=user_id,
+        )
+
+        result = await db.settlements.insert_one(settlement_doc.to_dict())
+        settlement = await db.settlements.find_one({"_id": result.inserted_id})
 
     await notify_group_members(
         db=db,
@@ -245,57 +248,59 @@ async def update_settlement(
         raise HTTPException(status_code=404, detail="Settlement not found")
 
     # 4. Fetch group by settlement["group_id"]
-    group = await _get_group_or_404(db, settlement["group_id"])
+    target_group_id = settlement["group_id"]
+    async with get_group_lock(target_group_id):
+        group = await _get_group_or_404(db, target_group_id)
 
-    # 5. Check user is a group member — raise 403 if not
-    await _require_member(group, user_id)
+        # 5. Check user is a group member — raise 403 if not
+        await _require_member(group, user_id)
 
-    member_ids = group.get("member_ids", [])
+        member_ids = group.get("member_ids", [])
 
-    # Effective payer and receiver
-    effective_payer_id = data.payer_id if data.payer_id is not None else settlement["payer_id"]
-    effective_receiver_id = data.receiver_id if data.receiver_id is not None else settlement["receiver_id"]
+        # Effective payer and receiver
+        effective_payer_id = data.payer_id if data.payer_id is not None else settlement["payer_id"]
+        effective_receiver_id = data.receiver_id if data.receiver_id is not None else settlement["receiver_id"]
 
-    # 6. Validate any new payer_id or receiver_id are group members
-    if data.payer_id is not None and data.payer_id not in member_ids:
-        raise HTTPException(status_code=400, detail="Payer is not a group member.")
-    if data.receiver_id is not None and data.receiver_id not in member_ids:
-        raise HTTPException(status_code=400, detail="Receiver is not a group member.")
+        # 6. Validate any new payer_id or receiver_id are group members
+        if data.payer_id is not None and data.payer_id not in member_ids:
+            raise HTTPException(status_code=400, detail="Payer is not a group member.")
+        if data.receiver_id is not None and data.receiver_id not in member_ids:
+            raise HTTPException(status_code=400, detail="Receiver is not a group member.")
 
-    # 7. Prevent payer_id == receiver_id
-    if effective_payer_id == effective_receiver_id:
-        raise HTTPException(status_code=400, detail="Payer and receiver must be different.")
+        # 7. Prevent payer_id == receiver_id
+        if effective_payer_id == effective_receiver_id:
+            raise HTTPException(status_code=400, detail="Payer and receiver must be different.")
 
-    # 8. Lookup new names from db.users if ids change
-    # 9. Build update_fields with only changed fields + updated_at: datetime.now(timezone.utc)
-    now = datetime.now(timezone.utc)
-    update_fields: dict = {"updated_at": now}
+        # 8. Lookup new names from db.users if ids change
+        # 9. Build update_fields with only changed fields + updated_at: datetime.now(timezone.utc)
+        now = datetime.now(timezone.utc)
+        update_fields: dict = {"updated_at": now}
 
-    if data.payer_id is not None:
-        payer_user = await db.users.find_one({"_id": ObjectId(data.payer_id)}, {"name": 1}) if ObjectId.is_valid(data.payer_id) else None
-        if not payer_user:
-            raise HTTPException(status_code=404, detail="Payer user not found.")
-        update_fields["payer_id"] = data.payer_id
-        update_fields["payer_name"] = payer_user["name"]
+        if data.payer_id is not None:
+            payer_user = await db.users.find_one({"_id": ObjectId(data.payer_id)}, {"name": 1}) if ObjectId.is_valid(data.payer_id) else None
+            if not payer_user:
+                raise HTTPException(status_code=404, detail="Payer user not found.")
+            update_fields["payer_id"] = data.payer_id
+            update_fields["payer_name"] = payer_user["name"]
 
-    if data.receiver_id is not None:
-        receiver_user = await db.users.find_one({"_id": ObjectId(data.receiver_id)}, {"name": 1}) if ObjectId.is_valid(data.receiver_id) else None
-        if not receiver_user:
-            raise HTTPException(status_code=404, detail="Receiver user not found.")
-        update_fields["receiver_id"] = data.receiver_id
-        update_fields["receiver_name"] = receiver_user["name"]
+        if data.receiver_id is not None:
+            receiver_user = await db.users.find_one({"_id": ObjectId(data.receiver_id)}, {"name": 1}) if ObjectId.is_valid(data.receiver_id) else None
+            if not receiver_user:
+                raise HTTPException(status_code=404, detail="Receiver user not found.")
+            update_fields["receiver_id"] = data.receiver_id
+            update_fields["receiver_name"] = receiver_user["name"]
 
-    if data.amount is not None:
-        update_fields["amount"] = data.amount
+        if data.amount is not None:
+            update_fields["amount"] = data.amount
 
-    if data.note is not None:
-        update_fields["note"] = data.note
+        if data.note is not None:
+            update_fields["note"] = data.note
 
-    # 10. Apply update
-    await db.settlements.update_one({"_id": sid}, {"$set": update_fields})
+        # 10. Apply update
+        await db.settlements.update_one({"_id": sid}, {"$set": update_fields})
 
-    # 11. Fetch updated settlement
-    updated_settlement = await db.settlements.find_one({"_id": sid})
+        # 11. Fetch updated settlement
+        updated_settlement = await db.settlements.find_one({"_id": sid})
 
     # 12. Send ONE notification to group:
     new_amount = updated_settlement["amount"]

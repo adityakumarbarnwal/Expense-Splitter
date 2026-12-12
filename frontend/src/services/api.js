@@ -90,6 +90,7 @@ export const groupsApi = {
   // Members — add by email (registered users only)
   addMember: (groupId, data) => apiClient.post(`/groups/${groupId}/members`, data).then((r) => r.data),
   removeMember: (groupId, userId) => apiClient.delete(`/groups/${groupId}/members/${userId}`),
+  getLeaveStatus: (groupId) => apiClient.get(`/groups/${groupId}/leave-status`).then((r) => r.data),
 };
 
 // ===========================

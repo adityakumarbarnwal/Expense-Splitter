@@ -9,8 +9,9 @@ Routes:
   POST   /api/v1/groups                    — Create group
   GET    /api/v1/groups/:id                — Get group detail
   PATCH  /api/v1/groups/:id               — Rename group
+  GET    /api/v1/groups/:id/leave-status   — Check if current user can leave group
   POST   /api/v1/groups/:id/members        — Add member by email
-  DELETE /api/v1/groups/:id/members/:uid   — Remove member
+  DELETE /api/v1/groups/:id/members/:uid   — Remove member / leave group
   GET    /api/v1/groups/:id/members        — List members
 """
 
@@ -18,18 +19,26 @@ import logging
 from collections import defaultdict
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
+from fastapi.responses import JSONResponse
 from bson import ObjectId
+from pymongo.errors import ConfigurationError, OperationFailure, PyMongoError
 
 from app.core.auth import get_current_user
-from app.db.database import get_database
+from app.db.database import get_client, get_database
 from app.models.documents import GroupDocument
 from app.schemas.all_schemas import (
     AddMemberRequest,
     CreateGroupRequest,
     GroupListItem,
     GroupResponse,
+    LeaveGroupStatusResponse,
     MemberInfo,
+    OutstandingMemberBalance,
     UpdateGroupRequest,
+)
+from app.services.balance_engine import (
+    get_group_lock,
+    get_member_outstanding_balances_in_group,
 )
 from app.services.notification_service import create_notification, notify_group_members
 from app.services.email_service import send_group_invitation_email
@@ -351,23 +360,60 @@ async def add_member(
     return await _build_group_response(db, updated_group)
 
 
-@router.delete("/{group_id}/members/{member_user_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def remove_member(
+@router.get("/{group_id}/leave-status", response_model=LeaveGroupStatusResponse)
+async def get_leave_status(
     group_id: str,
-    member_user_id: str,
     current_user=Depends(get_current_user),
 ):
     """
-    Remove a member from a group.
+    Live check of whether the current user can leave `group_id`.
 
-    Rules:
-    - Requester must be a group member
-    - Cannot remove the group creator (for MVP)
+    Always reads fresh expenses and settlements from MongoDB — never cached.
     """
     db = get_database()
     user_id = str(current_user["_id"])
     group = await _get_group_or_404(db, group_id)
     await _require_member(group, user_id)
+
+    is_creator = group.get("created_by") == user_id
+    try:
+        outstanding = await get_member_outstanding_balances_in_group(
+            db=db,
+            group_id=group_id,
+            target_user_id=user_id,
+            member_ids=group.get("member_ids", []),
+        )
+    except PyMongoError as exc:
+        logger.error("DB error checking leave status for group %s: %s", group_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database temporarily unavailable. Please try again.",
+        )
+
+    return LeaveGroupStatusResponse(
+        can_leave=(not is_creator) and (len(outstanding) == 0),
+        is_creator=is_creator,
+        group_id=group_id,
+        group_name=group.get("name", ""),
+        outstanding_balances=[OutstandingMemberBalance(**item) for item in outstanding],
+    )
+
+
+async def _execute_remove_member(
+    db,
+    group_oid: ObjectId,
+    group_id: str,
+    member_user_id: str,
+    actor_user_id: str,
+    session=None,
+):
+    """Validate balances against fresh DB records and atomically pull `member_user_id`."""
+    find_kwargs = {"session": session} if session is not None else {}
+    group = await db.groups.find_one({"_id": group_oid}, **find_kwargs)
+    if not group:
+        raise HTTPException(status_code=404, detail="Group not found")
+
+    await _require_member(group, actor_user_id)
 
     if member_user_id == group["created_by"]:
         raise HTTPException(
@@ -375,13 +421,119 @@ async def remove_member(
             detail="Cannot remove the group creator.",
         )
 
-    if member_user_id not in group.get("member_ids", []):
+    member_ids = group.get("member_ids", [])
+    if member_user_id not in member_ids:
         raise HTTPException(status_code=404, detail="User is not a member of this group.")
 
-    await db.groups.update_one(
-        {"_id": group["_id"]},
+    outstanding = await get_member_outstanding_balances_in_group(
+        db=db,
+        group_id=group_id,
+        target_user_id=member_user_id,
+        member_ids=member_ids,
+        session=session,
+    )
+    if outstanding:
+        detail_msg = (
+            "You cannot leave this group because you still have outstanding balances. "
+            "Please settle all pending amounts with the group members before leaving."
+            if member_user_id == actor_user_id
+            else "This member cannot be removed because they still have outstanding balances in this group. "
+                 "Please settle all pending amounts first."
+        )
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "detail": detail_msg,
+                "code": "OUTSTANDING_BALANCES",
+                "group_id": group_id,
+                "group_name": group.get("name", ""),
+                "member_user_id": member_user_id,
+                "outstanding_balances": outstanding,
+            },
+        )
+
+    update_kwargs = {"session": session} if session is not None else {}
+    res = await db.groups.update_one(
+        {"_id": group["_id"], "member_ids": member_user_id},
         {
             "$pull": {"member_ids": member_user_id},
             "$set": {"updated_at": datetime.now(timezone.utc)},
         },
+        **update_kwargs,
     )
+    if res.matched_count == 0:
+        raise HTTPException(status_code=404, detail="User is not a member of this group.")
+    return None
+
+
+@router.delete("/{group_id}/members/{member_user_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def remove_member(
+    group_id: str,
+    member_user_id: str,
+    current_user=Depends(get_current_user),
+):
+    """
+    Remove a member from a group (or leave the group when member_user_id == current user).
+
+    Rules:
+    - Requester must be a group member
+    - Cannot remove the group creator (for MVP)
+    - Target user MUST have zero outstanding balances in BOTH directions within this group
+    - Serialized per group and wrapped in a MongoDB transaction when supported
+    """
+    db = get_database()
+    user_id = str(current_user["_id"])
+    group_oid = _require_valid_object_id(group_id, "group ID")
+
+    lock = get_group_lock(group_id)
+    async with lock:
+        # Attempt MongoDB ACID transaction when a replica-set client is available
+        client = None
+        try:
+            client = get_client()
+        except RuntimeError:
+            client = None
+
+        if client is not None and hasattr(client, "start_session"):
+            try:
+                async with await client.start_session() as session:
+                    try:
+                        async with session.start_transaction():
+                            result = await _execute_remove_member(
+                                db=db,
+                                group_oid=group_oid,
+                                group_id=group_id,
+                                member_user_id=member_user_id,
+                                actor_user_id=user_id,
+                                session=session,
+                            )
+                            return result
+                    except (OperationFailure, ConfigurationError, NotImplementedError, TypeError) as tx_err:
+                        # Standalone MongoDB or test double without transaction support -> fall back cleanly
+                        logger.debug("Transactions unsupported for remove_member fallback: %s", tx_err)
+            except HTTPException:
+                raise
+            except PyMongoError as exc:
+                logger.error("DB error in remove_member transaction for group %s: %s", group_id, exc)
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Database temporarily unavailable. Please try again.",
+                )
+
+        try:
+            return await _execute_remove_member(
+                db=db,
+                group_oid=group_oid,
+                group_id=group_id,
+                member_user_id=member_user_id,
+                actor_user_id=user_id,
+                session=None,
+            )
+        except HTTPException:
+            raise
+        except PyMongoError as exc:
+            logger.error("DB error in remove_member for group %s: %s", group_id, exc)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Database temporarily unavailable. Please try again.",
+            )

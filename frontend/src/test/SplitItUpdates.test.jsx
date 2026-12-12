@@ -8,12 +8,13 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
-import apiClient, { dashboardApi, balancesApi } from '../services/api';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import apiClient, { dashboardApi, balancesApi, groupsApi } from '../services/api';
 import MemberDropdown from '../components/common/MemberDropdown';
 import NaturalLanguageInput from '../components/ai/NaturalLanguageInput';
 import DashboardPage from '../pages/DashboardPage';
 import FriendsPage from '../pages/FriendsPage';
+import GroupDetailPage from '../pages/GroupDetailPage';
 
 vi.mock('../contexts/AuthContext', () => ({
   useAuth: () => ({
@@ -227,5 +228,99 @@ describe('FriendsPage Consolidated Balances', () => {
     expect(screen.getByText('Rohit Dutta')).toBeInTheDocument();
     expect(screen.queryByText('Arpit Kumar')).not.toBeInTheDocument();
     expect(screen.queryByText('Priya Nair')).not.toBeInTheDocument();
+  });
+});
+
+describe('GroupDetailPage Leave Group Balance Restriction', () => {
+  const sampleGroup = {
+    id: 'g1',
+    name: 'Flatmates',
+    description: 'Apartment',
+    created_by: 'u2',
+    members: [
+      { id: 'u2', name: 'Priya Nair', email: 'priya@example.com' },
+      { id: 'u1', name: 'Aditya Barnwal', email: 'aditya@example.com' },
+      { id: 'u3', name: 'Arpit Kumar', email: 'arpit@example.com' },
+    ],
+    member_count: 3,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:00:00Z',
+  };
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('blocks leaving when outstanding balances exist and displays member breakdown + settle link', async () => {
+    vi.spyOn(groupsApi, 'get').mockResolvedValue(sampleGroup);
+    vi.spyOn(groupsApi, 'getLeaveStatus').mockResolvedValue({
+      can_leave: false,
+      is_creator: false,
+      group_id: 'g1',
+      group_name: 'Flatmates',
+      outstanding_balances: [
+        { member_id: 'u3', member_name: 'Arpit Kumar', direction: 'you_owe', amount: 500 },
+        { member_id: 'u2', member_name: 'Priya Nair', direction: 'owes_you', amount: 500 },
+      ],
+    });
+    const removeSpy = vi.spyOn(groupsApi, 'removeMember').mockResolvedValue(undefined);
+
+    render(
+      <MemoryRouter initialEntries={['/groups/g1']}>
+        <Routes>
+          <Route path="/groups/:groupId" element={<GroupDetailPage />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Leave Group/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Leave Group/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toBeInTheDocument();
+    });
+
+    expect(screen.getByText(/You cannot leave this group because you still have outstanding balances/i)).toBeInTheDocument();
+    expect(screen.getByText(/You owe ₹500\.00/i)).toBeInTheDocument();
+    expect(screen.getByText(/Owes you ₹500\.00/i)).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Go to Balances & Settle/i })).toHaveAttribute('href', '/groups/g1/balances');
+    expect(removeSpy).not.toHaveBeenCalled();
+  });
+
+  it('allows leaving when settled and navigates to /groups after confirmation', async () => {
+    vi.spyOn(groupsApi, 'get').mockResolvedValue(sampleGroup);
+    vi.spyOn(groupsApi, 'getLeaveStatus').mockResolvedValue({
+      can_leave: true,
+      is_creator: false,
+      group_id: 'g1',
+      group_name: 'Flatmates',
+      outstanding_balances: [],
+    });
+    const removeSpy = vi.spyOn(groupsApi, 'removeMember').mockResolvedValue(undefined);
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+
+    render(
+      <MemoryRouter initialEntries={['/groups/g1']}>
+        <Routes>
+          <Route path="/groups/:groupId" element={<GroupDetailPage />} />
+          <Route path="/groups" element={<div>Groups Landing</div>} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Leave Group/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Leave Group/i }));
+
+    await waitFor(() => {
+      expect(confirmSpy).toHaveBeenCalled();
+      expect(removeSpy).toHaveBeenCalledWith('g1', 'u1');
+      expect(screen.getByText('Groups Landing')).toBeInTheDocument();
+    });
   });
 });

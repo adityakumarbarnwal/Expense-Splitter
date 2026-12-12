@@ -15,6 +15,7 @@ Positive net = you are owed money.
 Negative net = you owe money.
 """
 
+import asyncio
 import logging
 from collections import defaultdict
 from bson import ObjectId
@@ -24,6 +25,17 @@ from app.db.database import retry_db_read
 
 logger = logging.getLogger(__name__)
 EPSILON = 0.005  # Amounts smaller than this are treated as zero
+
+_group_locks: dict[str, asyncio.Lock] = {}
+
+
+def get_group_lock(group_id: str) -> asyncio.Lock:
+    """Return a per-group asyncio.Lock to serialize membership leave vs settlement operations."""
+    lock = _group_locks.get(group_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _group_locks[group_id] = lock
+    return lock
 
 
 def compute_group_balances_from_docs(
@@ -363,4 +375,126 @@ async def calculate_friend_balances(
         users_by_id=users_by_id,
         expenses_by_group=expenses_by_group,
         settlements_by_group=settlements_by_group,
+    )
+
+
+def compute_member_outstanding_balances_in_group(
+    target_user_id: str,
+    member_ids: list[str],
+    member_names: dict[str, str],
+    expenses: list[dict],
+    settlements: list[dict],
+) -> list[dict]:
+    """
+    Compute every individual outstanding balance involving `target_user_id`
+    within a single group, checking BOTH directions (owes member / member owes user).
+
+    Does NOT collapse opposing obligations with different members into a single
+    group net balance (e.g., owing Arpit ₹500 while Rohit owes you ₹500 still
+    reports both ₹500 obligations as outstanding).
+
+    If the entire group is already settled (all member net balances == 0 within
+    EPSILON via compute_group_balances_from_docs), returns [] cleanly.
+    """
+    group_balances = compute_group_balances_from_docs(
+        member_ids=member_ids,
+        member_names=member_names,
+        expenses=expenses,
+        settlements=settlements,
+    )
+    if all(abs(b["net_balance"]) < EPSILON for b in group_balances.values()):
+        return []
+
+    pairwise: dict[str, float] = defaultdict(float)
+
+    for expense in expenses:
+        payer_id = expense["payer_id"]
+        for participant in expense.get("participants", []):
+            pid = participant["user_id"]
+            share = float(participant["share"])
+            if pid == payer_id:
+                continue
+            if payer_id == target_user_id:
+                pairwise[pid] += share
+            elif pid == target_user_id:
+                pairwise[payer_id] -= share
+
+    for settlement in settlements:
+        payer_id = settlement["payer_id"]
+        receiver_id = settlement["receiver_id"]
+        amount = float(settlement["amount"])
+        if payer_id == receiver_id:
+            continue
+        if payer_id == target_user_id:
+            pairwise[receiver_id] += amount
+        elif receiver_id == target_user_id:
+            pairwise[payer_id] -= amount
+
+    outstanding: list[dict] = []
+    for other_uid, raw_amt in pairwise.items():
+        rounded = round(raw_amt, 2)
+        if abs(rounded) < EPSILON:
+            continue
+        outstanding.append({
+            "member_id": other_uid,
+            "member_name": member_names.get(other_uid, "Unknown Member"),
+            "direction": "owes_you" if rounded > 0 else "you_owe",
+            "amount": round(abs(rounded), 2),
+        })
+
+    outstanding.sort(key=lambda x: (-x["amount"], x["member_name"].lower()))
+    return outstanding
+
+
+async def get_member_outstanding_balances_in_group(
+    db: AsyncIOMotorDatabase,
+    group_id: str,
+    target_user_id: str,
+    member_ids: list[str],
+    session=None,
+) -> list[dict]:
+    """
+    Fetch fresh expenses, settlements, and member names for `group_id` from
+    MongoDB (never cached) and return outstanding balances involving `target_user_id`.
+    """
+    if session is not None:
+        expenses = await db.expenses.find({"group_id": group_id}, session=session).to_list(10000)
+        settlements = await db.settlements.find({"group_id": group_id}, session=session).to_list(10000)
+    else:
+        expenses = await retry_db_read(
+            lambda: db.expenses.find({"group_id": group_id}).to_list(10000)
+        )
+        settlements = await retry_db_read(
+            lambda: db.settlements.find({"group_id": group_id}).to_list(10000)
+        )
+
+    involved_ids: set[str] = set(member_ids)
+    for exp in expenses:
+        involved_ids.add(exp["payer_id"])
+        for p in exp.get("participants", []):
+            involved_ids.add(p["user_id"])
+    for st in settlements:
+        involved_ids.add(st["payer_id"])
+        involved_ids.add(st["receiver_id"])
+
+    valid_oids = [ObjectId(uid) for uid in involved_ids if ObjectId.is_valid(uid)]
+    member_names: dict[str, str] = {}
+    if valid_oids:
+        if session is not None:
+            user_docs = await db.users.find(
+                {"_id": {"$in": valid_oids}}, {"name": 1}, session=session
+            ).to_list(1000)
+        else:
+            user_docs = await retry_db_read(
+                lambda: db.users.find({"_id": {"$in": valid_oids}}, {"name": 1}).to_list(1000)
+            )
+        for u in user_docs:
+            member_names[str(u["_id"])] = u.get("name", "Unknown Member")
+
+    return compute_member_outstanding_balances_in_group(
+        target_user_id=target_user_id,
+        member_ids=member_ids,
+        member_names=member_names,
+        expenses=expenses,
+        settlements=settlements,
     )
