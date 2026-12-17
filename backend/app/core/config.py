@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-2.5-flash"
 
     # Email
+    mail_provider: str = "brevo"  # "brevo" (HTTP API) or "smtp"
+    brevo_api_key: str = ""
     mail_username: str = ""
     mail_password: str = ""
     mail_from: str = "noreply@expensesplitter.app"
@@ -42,7 +44,7 @@ class Settings(BaseSettings):
     mail_port: int = 587
     mail_starttls: bool = True
     mail_ssl_tls: bool = False
-    mail_enabled: bool = False  # Set true in production with real SMTP
+    mail_enabled: bool = False  # Set true in production with real email credentials
 
     # CORS
     allowed_origins: str = "http://localhost:5173,http://localhost:3000"
