@@ -29,6 +29,9 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_expires_minutes: int = 60 * 24 * 7  # 7 days
 
+    # Authentication Cookie
+    cookie_secure: bool = False  # Set COOKIE_SECURE=true in production HTTPS deployments
+
     # AI / Gemini
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"

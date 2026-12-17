@@ -53,7 +53,7 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 COOKIE_NAME = "access_token"
-COOKIE_MAX_AGE = 60 * 60 * 24 * 7  # 7 days in seconds
+COOKIE_MAX_AGE = settings.jwt_expires_minutes * 60
 
 MAX_OTP_REQUESTS_24H = 5
 OTP_WINDOW_HOURS = 24
@@ -183,9 +183,10 @@ async def register(data: RegisterRequest, response: Response):
         key=COOKIE_NAME,
         value=token,
         httponly=True,
-        max_age=COOKIE_MAX_AGE,
+        max_age=settings.jwt_expires_minutes * 60,
         samesite="lax",
-        secure=False,  # Set True in production with HTTPS
+        secure=settings.cookie_secure,
+        path="/",
     )
 
     return AuthResponse(
@@ -235,9 +236,10 @@ async def login(data: LoginRequest, response: Response):
         key=COOKIE_NAME,
         value=token,
         httponly=True,
-        max_age=COOKIE_MAX_AGE,
+        max_age=settings.jwt_expires_minutes * 60,
         samesite="lax",
-        secure=False,
+        secure=settings.cookie_secure,
+        path="/",
     )
 
     logger.info("User logged in: %s", user["email"])
@@ -247,7 +249,13 @@ async def login(data: LoginRequest, response: Response):
 @router.post("/logout")
 async def logout(response: Response):
     """Clear the auth cookie."""
-    response.delete_cookie(key=COOKIE_NAME, samesite="lax")
+    response.delete_cookie(
+        key=COOKIE_NAME,
+        path="/",
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite="lax",
+    )
     return {"message": "Logged out successfully"}
 
 

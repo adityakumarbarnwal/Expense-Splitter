@@ -24,8 +24,10 @@ vi.mock('../contexts/AuthContext', () => ({
 }));
 
 describe('API timeout configuration', () => {
-  it('removes the 30,000ms global client timeout restriction', () => {
+  it('removes the 30,000ms global client timeout restriction and uses same-origin /api/v1 baseURL', () => {
     expect(apiClient.defaults.timeout).toBe(0);
+    expect(apiClient.defaults.baseURL).toBe('/api/v1');
+    expect(apiClient.defaults.withCredentials).toBe(true);
   });
 });
 
